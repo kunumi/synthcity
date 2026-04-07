@@ -22,6 +22,13 @@ from synthcity.plugins.core.models.syn_seq.syn_seq_encoder import Syn_SeqEncoder
 from synthcity.utils.compression import compress_dataset, decompress_dataset
 from synthcity.utils.serialization import dataframe_hash
 
+try:
+    import pyspark.sql as _pyspark_sql
+
+    _PYSPARK_AVAILABLE = True
+except ImportError:
+    _PYSPARK_AVAILABLE = False
+
 
 class DataLoader(metaclass=ABCMeta):
     """
@@ -2031,6 +2038,312 @@ class Syn_SeqDataLoader(DataLoader):
         )
         new_loader._encoder = self._encoder
         return new_loader
+
+
+class SparkDataLoader(DataLoader):
+    """
+    .. inheritance-diagram:: synthcity.plugins.core.dataloader.SparkDataLoader
+        :parts: 1
+
+    DataLoader for massive PySpark DataFrames (e.g. Databricks tables).
+
+    Data stays in Spark until `.dataframe()` is called. At that point, if the
+    table has more than ``max_rows`` rows, a random sample is drawn at the Spark
+    level before `.toPandas()`. The resulting pandas DataFrame is cached so the
+    collect happens at most once.
+
+    Spark-native operations (`sample`, `drop`) are executed lazily without
+    collection. `train()` / `test()` collect first and then apply a stratified
+    sklearn split, returning `GenericDataLoader` instances.
+
+    Because synthcity synthesizers always output small pandas DataFrames,
+    `info()` reports ``data_type="generic"`` so that `create_from_info` routes
+    synthetic output through `GenericDataLoader.from_info` without needing an
+    active SparkSession.
+
+    Constructor Args:
+        data: pyspark.sql.DataFrame
+            The distributed PySpark DataFrame to wrap.
+        target_column: str, optional
+            Name of the target/label column. Defaults to the last column.
+        sensitive_features: list
+            Column names treated as sensitive attributes.
+        important_features: list
+            Column names treated as important (used by SurvivalGAN).
+        fairness_column: str, optional
+            Column used for fairness evaluation.
+        domain_column: str, optional
+            Column used for domain adaptation.
+        random_state: int
+            Seed for reproducible sampling / splitting.
+        train_size: float
+            Fraction of data used for training (default 0.8).
+        max_rows: int
+            Maximum number of rows to collect to the driver. If the Spark DF
+            has more rows, a random sample of exactly ``max_rows`` rows is
+            drawn in Spark before `.toPandas()`. Default: 1_000_000.
+    """
+
+    def __init__(
+        self,
+        data: Any,  # pyspark.sql.DataFrame — typed as Any to avoid import at class definition
+        target_column: Optional[str] = None,
+        sensitive_features: List[str] = [],
+        important_features: List[str] = [],
+        fairness_column: Optional[str] = None,
+        domain_column: Optional[str] = None,
+        random_state: int = 0,
+        train_size: float = 0.8,
+        max_rows: int = 1_000_000,
+        **kwargs: Any,
+    ) -> None:
+        if not _PYSPARK_AVAILABLE:
+            raise ImportError(
+                "pyspark is required for SparkDataLoader. "
+                "Install it with: pip install synthcity[spark]"
+            )
+
+        spark_cols = list(data.columns)
+
+        if target_column is None:
+            target_column = spark_cols[-1]
+
+        self.target_column = target_column
+        self.fairness_column = fairness_column
+        self.domain_column = domain_column
+        self.max_rows = max_rows
+
+        # Lazy state — populated on first _collect() call
+        self._pandas_cache: Optional[pd.DataFrame] = None
+        self._row_count: Optional[int] = None
+
+        super().__init__(
+            data_type="spark",
+            data=data,
+            static_features=spark_cols,
+            sensitive_features=sensitive_features,
+            important_features=important_features,
+            outcome_features=[target_column],
+            random_state=random_state,
+            train_size=train_size,
+        )
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _get_row_count(self) -> int:
+        if self._pandas_cache is not None:
+            return len(self._pandas_cache)
+        if self._row_count is None:
+            self._row_count = self.data.count()
+        return self._row_count
+
+    def _collect(self) -> pd.DataFrame:
+        """Collect the Spark DF to pandas, sampling if over max_rows."""
+        if self._pandas_cache is not None:
+            return self._pandas_cache
+        if self.data is None:
+            raise RuntimeError(
+                "SparkDataLoader: Spark DataFrame is stale (set to None after "
+                "__setitem__) but pandas cache is missing."
+            )
+        count = self._get_row_count()
+        spark_df = self.data
+        if count > self.max_rows:
+            fraction = self.max_rows / count
+            spark_df = spark_df.sample(
+                withReplacement=False, fraction=fraction, seed=self.random_state
+            ).limit(self.max_rows)  # sample() is probabilistic; limit enforces the hard cap
+        pdf = spark_df.toPandas()
+        pdf.columns = pdf.columns.astype(str)
+        self._pandas_cache = pdf
+        return pdf
+
+    def _spark_kwargs(self) -> Dict:
+        """Return constructor kwargs for creating a new SparkDataLoader."""
+        return dict(
+            target_column=self.target_column,
+            sensitive_features=list(self.sensitive_features),
+            important_features=list(self.important_features),
+            fairness_column=self.fairness_column,
+            domain_column=self.domain_column,
+            random_state=self.random_state,
+            train_size=self.train_size,
+            max_rows=self.max_rows,
+        )
+
+    def _generic_kwargs(self) -> Dict:
+        """Return constructor kwargs for creating a GenericDataLoader."""
+        return dict(
+            sensitive_features=list(self.sensitive_features),
+            important_features=list(self.important_features),
+            target_column=self.target_column,
+            fairness_column=self.fairness_column,
+            domain_column=self.domain_column,
+            random_state=self.random_state,
+            train_size=self.train_size,
+        )
+
+    # ------------------------------------------------------------------
+    # DataLoader abstract interface
+    # ------------------------------------------------------------------
+
+    def decorate(self, data: Any) -> "DataLoader":
+        if isinstance(data, pd.DataFrame):
+            return GenericDataLoader(data, **self._generic_kwargs())
+        # Spark DF — wrap lazily
+        return SparkDataLoader(data, **self._spark_kwargs())
+
+    @property
+    def shape(self) -> tuple:
+        return (self._get_row_count(), len(self.columns))
+
+    @property
+    def columns(self) -> list:
+        if self.data is not None:
+            return list(self.data.columns)
+        return list(self._pandas_cache.columns)
+
+    def dataframe(self) -> pd.DataFrame:
+        return self._collect()
+
+    def numpy(self) -> np.ndarray:
+        return self.dataframe().values
+
+    def __len__(self) -> int:
+        return self._get_row_count()
+
+    def __getitem__(self, feature: Union[str, list, int]) -> Any:
+        return self._collect()[feature]
+
+    def __setitem__(self, feature: str, val: Any) -> None:
+        pdf = self._collect()
+        pdf[feature] = val
+        self._pandas_cache = pdf
+        self.data = None  # Spark DF is now stale
+
+    def unpack(self, as_numpy: bool = False, pad: bool = False) -> Any:
+        pdf = self._collect()
+        X = pdf.drop(columns=[self.target_column])
+        y = pdf[self.target_column]
+        if as_numpy:
+            return np.asarray(X), np.asarray(y)
+        return X, y
+
+    def sample(self, count: int, random_state: int = 0) -> "DataLoader":
+        if self._pandas_cache is not None:
+            return self.decorate(
+                self._pandas_cache.sample(count, random_state=random_state)
+            )
+        total = self._get_row_count()
+        fraction = min(1.0, count / total)
+        sampled = self.data.sample(
+            withReplacement=False, fraction=fraction, seed=random_state
+        ).limit(count)
+        return SparkDataLoader(sampled, **self._spark_kwargs())
+
+    def drop(self, columns: list = []) -> "DataLoader":
+        if self._pandas_cache is not None:
+            return self.decorate(self._pandas_cache.drop(columns=columns))
+        kw = self._spark_kwargs()
+        kw["sensitive_features"] = [
+            f for f in kw["sensitive_features"] if f not in columns
+        ]
+        kw["important_features"] = [
+            f for f in kw["important_features"] if f not in columns
+        ]
+        return SparkDataLoader(self.data.drop(*columns), **kw)
+
+    def _train_test_split(self) -> Tuple:
+        pdf = self._collect()
+        stratify = None
+        if self.target_column in pdf.columns:
+            target = pdf[self.target_column]
+            if target.value_counts().min() > 1:
+                stratify = target
+        return train_test_split(
+            pdf,
+            train_size=self.train_size,
+            random_state=self.random_state,
+            stratify=stratify,
+        )
+
+    def train(self) -> "DataLoader":
+        train_data, _ = self._train_test_split()
+        return self.decorate(train_data.reset_index(drop=True))
+
+    def test(self) -> "DataLoader":
+        _, test_data = self._train_test_split()
+        return self.decorate(test_data.reset_index(drop=True))
+
+    def fillna(self, value: Any) -> "DataLoader":
+        self._pandas_cache = self._collect().fillna(value)
+        return self
+
+    def satisfies(self, constraints: Constraints) -> bool:
+        return constraints.is_valid(self._collect())
+
+    def match(self, constraints: Constraints) -> "DataLoader":
+        return self.decorate(constraints.match(self._collect()))
+
+    def compression_protected_features(self) -> list:
+        protected = [self.target_column]
+        if self.domain_column is not None:
+            protected.append(self.domain_column)
+        return protected
+
+    def compress(self) -> Tuple["DataLoader", Dict]:
+        pdf = self._collect().copy()
+        protected = self.compression_protected_features()
+        to_compress = pdf.drop(columns=protected)
+        compressed, context = compress_dataset(to_compress)
+        for col in protected:
+            compressed[col] = pdf[col]
+        return self.decorate(compressed), context
+
+    def decompress(self, context: Dict) -> "DataLoader":
+        return self.decorate(decompress_dataset(self._collect(), context))
+
+    def info(self) -> dict:
+        return {
+            "data_type": "generic",  # intentionally "generic" so create_from_info works without SparkSession
+            "len": self._get_row_count(),
+            "static_features": list(self.columns),
+            "sensitive_features": list(self.sensitive_features),
+            "important_features": list(self.important_features),
+            "outcome_features": [self.target_column] if self.target_column else [],
+            "target_column": self.target_column,
+            "fairness_column": self.fairness_column,
+            "domain_column": self.domain_column,
+            "train_size": self.train_size,
+        }
+
+    @staticmethod
+    def from_info(data: pd.DataFrame, info: dict) -> "GenericDataLoader":
+        """Reconstruct from metadata. Returns GenericDataLoader (no SparkSession needed)."""
+        if not isinstance(data, pd.DataFrame):
+            raise ValueError(
+                f"SparkDataLoader.from_info expects a pd.DataFrame, got {type(data)}"
+            )
+        return GenericDataLoader(
+            data,
+            sensitive_features=info.get("sensitive_features", []),
+            important_features=info.get("important_features", []),
+            target_column=info.get("target_column", None),
+            fairness_column=info.get("fairness_column", None),
+            domain_column=info.get("domain_column", None),
+            train_size=info.get("train_size", 0.8),
+        )
+
+    def is_tabular(self) -> bool:
+        return True
+
+    def get_fairness_column(self) -> Union[str, Any]:
+        return self.fairness_column
+
+    def domain(self) -> Optional[str]:
+        return self.domain_column
 
 
 @validate_arguments(config=dict(arbitrary_types_allowed=True))

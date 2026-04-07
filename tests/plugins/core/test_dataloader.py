@@ -1,7 +1,10 @@
 # stdlib
+import importlib.util
 import sys
 from datetime import datetime
 from typing import Any
+
+_pyspark_available = importlib.util.find_spec("pyspark") is not None
 
 # third party
 import numpy as np
@@ -16,6 +19,7 @@ from torchvision import datasets, transforms
 from synthcity.plugins.core.dataloader import (
     GenericDataLoader,
     ImageDataLoader,
+    SparkDataLoader,
     SurvivalAnalysisDataLoader,
     Syn_SeqDataLoader,
     TimeSeriesDataLoader,
@@ -900,3 +904,166 @@ def test_syn_seq_dataloader_compression() -> None:
 
     assert len(decompressed) == len(loader)
     assert decompressed.shape[1] == loader.shape[1]
+
+
+# ---------------------------------------------------------------------------
+# SparkDataLoader tests
+# (skipped automatically if pyspark is not installed)
+# ---------------------------------------------------------------------------
+
+_skip_spark = pytest.mark.skipif(
+    not _pyspark_available, reason="pyspark not installed"
+)
+
+
+def _make_spark_df(n_rows: int = 200) -> Any:
+    from pyspark.sql import SparkSession
+
+    spark = (
+        SparkSession.builder.master("local[1]")
+        .appName("synthcity-test")
+        .config("spark.driver.memory", "512m")
+        .config("spark.executor.memory", "512m")
+        .getOrCreate()
+    )
+    X, y = load_breast_cancer(return_X_y=True, as_frame=True)
+    X["target"] = y
+    return spark.createDataFrame(X.head(n_rows))
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_sanity() -> None:
+    sdf = _make_spark_df(200)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    assert loader.type() == "spark"
+    assert loader.is_tabular()
+    assert len(loader) == 200
+    assert loader.shape == (200, sdf.schema.__len__())
+    assert "target" in loader.columns
+
+    pdf = loader.dataframe()
+    assert isinstance(pdf, pd.DataFrame)
+    assert pdf.shape[0] == 200
+
+    arr = loader.numpy()
+    assert arr.shape == pdf.shape
+
+    sampled = loader.sample(50)
+    assert len(sampled) == 50
+
+    dropped = loader.drop(["target"])
+    assert "target" not in dropped.columns
+
+    train_loader = loader.train()
+    test_loader = loader.test()
+    assert len(train_loader) + len(test_loader) == len(loader)
+
+    h = loader.hash()
+    assert isinstance(h, str) and len(h) > 0
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_collection_is_cached() -> None:
+    sdf = _make_spark_df(100)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    pdf1 = loader.dataframe()
+    pdf2 = loader.dataframe()
+    assert pdf1 is pdf2
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_max_rows_sampling() -> None:
+    sdf = _make_spark_df(200)
+    loader = SparkDataLoader(sdf, target_column="target", max_rows=50)
+
+    pdf = loader.dataframe()
+    assert len(pdf) <= 50
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_info_data_type() -> None:
+    sdf = _make_spark_df(100)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    info = loader.info()
+    assert info["data_type"] == "generic"
+    assert info["target_column"] == "target"
+    assert "static_features" in info
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_setitem_invalidates_spark() -> None:
+    sdf = _make_spark_df(100)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    # Force collection
+    _ = loader.dataframe()
+
+    loader["new_col"] = 0
+
+    assert loader.data is None
+    assert loader._pandas_cache is not None
+    assert "new_col" in loader._pandas_cache.columns
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_encode_decode() -> None:
+    sdf = _make_spark_df(100)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    encoded, encoders = loader.encode()
+    assert isinstance(encoded, GenericDataLoader)
+
+    decoded = encoded.decode(encoders)
+    assert isinstance(decoded, GenericDataLoader)
+    assert set(decoded.columns) == set(loader.columns)
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_train_test_split() -> None:
+    sdf = _make_spark_df(200)
+    loader = SparkDataLoader(sdf, target_column="target", train_size=0.8)
+
+    train_loader = loader.train()
+    test_loader = loader.test()
+
+    assert len(train_loader) + len(test_loader) == len(loader)
+    assert len(train_loader) > len(test_loader)
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_compress_decompress() -> None:
+    sdf = _make_spark_df(200)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    compressed, context = loader.compress()
+    assert len(compressed) == len(loader)
+    assert compressed.shape[1] <= loader.shape[1]
+    assert "target" in compressed.columns
+
+    decompressed = compressed.decompress(context)
+    assert len(decompressed) == len(loader)
+    assert decompressed.shape[1] == loader.shape[1]
+
+
+@_skip_spark
+@pytest.mark.slow
+def test_spark_dataloader_create_from_info_returns_generic() -> None:
+    sdf = _make_spark_df(100)
+    loader = SparkDataLoader(sdf, target_column="target")
+
+    info = loader.info()
+    pdf = loader.dataframe()
+
+    result = create_from_info(pdf, info)
+    assert isinstance(result, GenericDataLoader)
